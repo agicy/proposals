@@ -92,24 +92,40 @@ overloads accepting <code>std::ostream</code> to allow a more efficient implemen
 such that <code>std::print(stream, fmt, args...)</code> performance is on par with
 <code>std::format_to(std::ostreambuf_iterator(stream), fmt, args...)</code>.</p>
 
+<p>For example, when formatting two 512-byte strings <code>s1, s2</code> into a reused
+<code>std::ostringstream stream</code> (<code>multi_str</code> / 1024 B cell from the
+<a href="#impact">section 4</a> BABA benchmark suite, GCC 17 trunk, <code>-O2</code>):</p>
+
 <table><tbody>
   <tr>
     <th>Code</th>
-    <th>Time</th>
+    <th>i9-12900H</th>
+    <th>Xeon E5-2660 v4</th>
   </tr>
 
   <tr>
-   <td><code>std::format_to(std::ostreambuf_iterator(stream), "{} {} {}", 10, 3.14, text);</code></td>
-   <td>147ns</td>
+   <td><code>std::format_to(std::ostreambuf_iterator(stream), "{} {}", s1, s2);</code></td>
+   <td>141 ns (1.00x)</td>
+   <td>279 ns (1.00x)</td>
   </tr>
 
   <tr>
-   <td><code>std::print(stream, "{} {} {}", 10, 3.14, text);</code></td>
-   <td>252ns</td>
+   <td><code>std::print(stream, "{} {}", s1, s2);</code> (unbuffered prototype)</td>
+   <td>154 ns (1.09x)</td>
+   <td>302 ns (1.08x)</td>
+  </tr>
+
+  <tr>
+   <td><code>std::print(stream, "{} {}", s1, s2);</code> (current buffered)</td>
+   <td>300 ns (2.13x)</td>
+   <td>567 ns (2.03x)</td>
   </tr>
 </tbody></table>
 
-<p>The above numbers can be reproduced using the following <a href="https://godbolt.org/z/E988e9WWf">link</a>.</p>
+<p>A similar gap between current <code>std::format_to(std::ostreambuf_iterator(stream), ...)</code>
+and buffered <code>std::print(stream, ...)</code> on <code>std::ospanstream</code> can be
+reproduced online at <a href="https://godbolt.org/z/E988e9WWf">godbolt.org/z/E988e9WWf</a>
+(see <a href="#impact">section 4</a> for full multi-platform measurements and raw data).</p>
 
 <h2><a name="history">2. Revision history</a></h2>
 
@@ -120,7 +136,8 @@ such that <code>std::print(stream, fmt, args...)</code> performance is on par wi
 <h2><a name="motivation">3. Motivation and Scope</a></h2>
 
 <p>The <code>libstdc++</code> implementation of <code>std::format_to</code>
-has recently been modified (TODO patch series) to provide more efficient
+has recently been modified (commits <a href="https://gcc.gnu.org/g:e3e95b8b8fb3">e3e95b8b8fb3</a>,
+<a href="https://gcc.gnu.org/g:d9b799e27aa3">d9b799e27aa3</a>, and <a href="https://gcc.gnu.org/g:0876c8b7f4ed">0876c8b7f4ed</a>) to provide more efficient
 behavior when writing to <code>ostreambuf_iterator</code>: the characters
 are written directly to the put area of the underlying <code>std::streambuf</code>.</p>
 
@@ -254,7 +271,13 @@ cases.</p>
 calling <code>format_to</code> with <code>std::ostreambuf_iterator</code> over
 <code>std::spanstream</code> (i.e. what <code>std::print</code> could do) is only
 a few percent slower than formatting to <code>char*</code> directly
-(<a href="https://godbolt.org/z/e6aG6vYhz">live link</a>).</p>
+(<a href="https://godbolt.org/z/e6aG6vYhz">live link</a>).
+Even when formatting into a reused <code>std::stringstream</code> object whose internal
+buffer is dynamically allocated and moved out on each call via <code>std::move(stream).str()</code>,
+<code>std::format_to(std::ostreambuf_iterator(stream), ...)</code> is on par with
+calling <code>std::format(...)</code> directly (<a href="https://godbolt.org/z/da8svzj7Y">live link</a>),
+whereas current buffered <code>std::print</code> must pay for both formatting into an
+intermediate <code>std::string</code> and copying the result into the stream.</p>
 
 <p>While the above illustrates the drawback of the current specification, this option
 requires neither breaking changes nor additional complexity for users implementing
@@ -292,8 +315,185 @@ TODO:
 
 <h2><a name="impact">4. Impact and Implementability</a></h2>
 
-<p>This paper proposes modifications to an in-flight paper, and thus
-has no impact on the standard.</p>
+<h3><a name="impact.impl">4.1. Implementation experience</a></h3>
+
+<p>The direct-to-streambuf path has been prototyped in <code>libstdc++</code>
+by reusing <code>__format::_Streambuf_sink</code> (already in GCC trunk for
+<code>std::format_to(std::ostreambuf_iterator, ...)</code>) inside
+<code>vprint_nonunicode(std::ostream&amp;, ...)</code> (to which
+<code>vprint_unicode</code> delegates on non-Windows targets), avoiding the intermediate
+<code>std::string</code> allocation and copy while preserving the
+<code>[ostream.formatted.print]</code> <code>badbit</code> and exception-propagation
+rules (modulo partial output on throw as discussed in
+<a href="#motivation.throwing">section 3.1.1</a>).
+To evaluate both Option 2 and Option 3 within the same prototype,
+<code>std::print(std::ostream&amp;, ...)</code> was gated on
+<code>enable_nonlocking_formatter_optimization</code> (dispatching to
+<code>vprint_nonunicode</code> or a buffered fallback), whereas
+<code>vprint_nonunicode</code> itself always formatted directly without an opt-in check.</p>
+
+<p>From an implementation perspective, Option 2 is simpler than Option 3:
+it requires no compile-time branching on <code>enable_nonlocking_formatter_optimization</code>
+(or a dedicated opt-in trait), no second set of <code>vprint_*</code> overloads,
+and extends the optimization automatically to all user-defined formatters without
+requiring per-type opt-in.</p>
+
+<p>One implementation detail observed on <code>std::ofstream</code> for very large
+outputs (&ge;64 KiB, well beyond the ~8 KiB <code>basic_filebuf</code> put area):
+the buffered path issues a single bulk <code>sputn</code> that bypasses the ~8 KiB buffer
+in one write, whereas <code>_Streambuf_sink</code> flushes incrementally through its
+256-byte fallback stack buffer (~5&ndash;7% slower in <a href="#impact.bench.io">section 4.2.3</a>). Using a larger fallback
+buffer (e.g. 4 KiB) reduces the flush frequency and mitigates this overhead.</p>
+
+<h3><a name="impact.bench">4.2. Benchmark measurements</a></h3>
+
+<p>Beyond single microbenchmarks, the prototype was evaluated with a 372-cell
+benchmark matrix covering string, integer, floating-point, locale, chrono, tuple,
+and non-opt-in user-defined formatters (4 B to 4096 B) into a reused
+<code>std::ostringstream</code> with an 8192-byte pre-reserved buffer rewound via
+<code>seekp(0)</code>, an 18-cell I/O suite constructing a fresh <code>FILE*</code>,
+<code>std::ostringstream</code>, or <code>std::ofstream</code> per iteration (up to 1 MiB),
+and <code>perf stat</code> instruction counts. The benchmark suite, tuning scripts, and
+raw data for both machines are available at
+<a href="https://github.com/agicy/std-print-benchmarks">github.com/agicy/std-print-benchmarks</a>.</p>
+
+<p>The full suite was run on two Intel microarchitectures with the same GCC 17 trunk
+compiler (differing only in the prototype <code>libstdc++</code> headers), pinned to
+physical cores with turbo and hyper-threading disabled:</p>
+<ul>
+  <li><b>Intel Core i9-12900H</b> (Alder Lake): untouched control medians measured 0.997x
+      for <code>print(FILE*)</code> and 0.994x for the buffered fallback.</li>
+  <li><b>Intel Xeon E5-2660 v4</b> (Broadwell): untouched control medians measured 0.998x
+      for <code>print(FILE*)</code> and 1.007x for the buffered fallback.</li>
+</ul>
+
+<h4><a name="impact.bench.length">4.2.1. <code>std::print(std::ostream&amp;, ...)</code> speedup by output length</a></h4>
+
+<p>Speedups below are computed as <code>before / after</code> (&gt;1.00x means faster)
+over per-length totals summed across all 17 core format specs. Because those 17 specs
+include the buffered <code>non_opt_in_str</code> control, these totals are conservative
+for Option 3 (across the 16 opt-in specs alone, the core-spec total is 1.45x on i9-12900H
+and 1.40x on Xeon E5-2660 v4):</p>
+
+<table><tbody>
+  <tr>
+    <th>Output length</th>
+    <th>i9-12900H speedup</th>
+    <th>Xeon E5-2660 v4 speedup</th>
+    <th>Notes</th>
+  </tr>
+  <tr>
+    <td>4 B</td><td>1.04x</td><td>1.03x</td><td>Fixed sentry/badbit cost dominates</td>
+  </tr>
+  <tr>
+    <td>16 B</td><td>1.05x</td><td>1.03x</td><td><code>plain_str</code>: 1.39x (i9) / 1.34x (Xeon)</td>
+  </tr>
+  <tr>
+    <td>64 B</td><td>1.05x</td><td>1.04x</td><td><code>plain_str</code>: 1.38x (i9) / 1.33x (Xeon)</td>
+  </tr>
+  <tr>
+    <td>256 B</td><td>1.19x</td><td>1.19x</td><td>Intermediate string copy eliminated</td>
+  </tr>
+  <tr>
+    <td>1024 B</td><td>1.47x</td><td>1.41x</td><td><code>multi_str</code>: 1.95x (i9) / 1.88x (Xeon)</td>
+  </tr>
+  <tr>
+    <td>4096 B</td><td>1.69x</td><td>1.63x</td><td><code>multi_str</code>: up to 2.92x (i9) / 2.86x (Xeon)</td>
+  </tr>
+  <tr>
+    <td><b>Core-spec total</b></td><td><b>1.39x</b></td><td><b>1.35x</b></td><td>32.9 &rarr; 23.7 &mu;s (i9) / 62.8 &rarr; 46.4 &mu;s (Xeon)</td>
+  </tr>
+</tbody></table>
+
+<h4><a name="impact.bench.parity">4.2.2. Parity with <code>std::format_to</code> and Option 2 vs Option 3</a></h4>
+
+<p>The table below reports median <b>time ratios</b> (<code>print / format_to</code>,
+where 1.00x is parity and &gt;1.00x means <code>print</code> is slower) across all 124 cells
+(including the 6 buffered <code>non_opt_in_str</code> cells). Unlike the pre-<code>_Streambuf_sink</code>
+baseline in the repository's <code>report.md</code>, the <code>trunk</code> value compares
+current buffered <code>std::print</code> against <code>_Streambuf_sink</code>-backed
+<code>std::format_to</code>:</p>
+
+<table><tbody>
+  <tr>
+    <th><code>print / format_to</code> time ratio (trunk &rarr; unbuffered)</th>
+    <th>i9-12900H</th>
+    <th>Xeon E5-2660 v4</th>
+  </tr>
+  <tr>
+    <td>Median across all 124 cells</td>
+    <td>1.15x &rarr; <b>1.05x</b></td>
+    <td>1.16x &rarr; <b>1.04x</b></td>
+  </tr>
+  <tr>
+    <td>Median at &ge;1024 B (max on <code>multi_str/4096</code>)</td>
+    <td>1.68x (max 3.04x) &rarr; <b>1.04x</b></td>
+    <td>1.53x (max 2.94x) &rarr; <b>1.02x</b></td>
+  </tr>
+</tbody></table>
+
+<p>For a user-defined formatter (<code>non_opt_in_str</code>) that does not specialize
+<code>enable_nonlocking_formatter_optimization</code>, the table below compares
+<code>before / after</code> <b>speedups</b> (&gt;1.00x means faster) under Option 3
+(<code>print</code> buffered fallback, within noise of 1.00x) and Option 2
+(<code>vprint_nonunicode</code> direct path):</p>
+
+<table><tbody>
+  <tr>
+    <th><code>non_opt_in_str</code> speedup (1024 B / 4096 B)</th>
+    <th>i9-12900H</th>
+    <th>Xeon E5-2660 v4</th>
+  </tr>
+  <tr>
+    <td>Option 3 (<code>print</code> buffered fallback)</td>
+    <td>0.99x / 0.99x</td>
+    <td>1.00x / 0.95x</td>
+  </tr>
+  <tr>
+    <td>Option 2 (<code>vprint_nonunicode</code> direct path)</td>
+    <td><b>1.36x / 1.61x</b></td>
+    <td><b>1.35x / 1.46x</b></td>
+  </tr>
+</tbody></table>
+
+<h4><a name="impact.bench.io">4.2.3. Hardware instruction counts and large I/O sinks</a></h4>
+
+<p>Values below show <code>before &rarr; after</code> with the <code>before / after</code>
+ratio in parentheses (computed from unrounded measurements; &gt;1.00x means fewer
+instructions or lower latency):</p>
+
+<table><tbody>
+  <tr>
+    <th>Benchmark</th>
+    <th>i9-12900H (before &rarr; after)</th>
+    <th>Xeon E5-2660 v4 (before &rarr; after)</th>
+  </tr>
+  <tr>
+    <td><code>perf stat</code>: <code>print plain_str/4096</code> (instr/op)</td>
+    <td>1643 &rarr; 1084 (<b>1.51x</b>)</td>
+    <td>2419 &rarr; 1486 (<b>1.63x</b>)</td>
+  </tr>
+  <tr>
+    <td><code>perf stat</code>: <code>print right_int/1024</code> (instr/op)</td>
+    <td>4064 &rarr; 2371 (<b>1.71x</b>)</td>
+    <td>4086 &rarr; 2406 (<b>1.70x</b>)</td>
+  </tr>
+  <tr>
+    <td><code>perf stat</code>: <code>print chrono_hms/4096</code> (instr/op)</td>
+    <td>13532 &rarr; 9267 (<b>1.46x</b>)</td>
+    <td>17262 &rarr; 12420 (<b>1.39x</b>)</td>
+  </tr>
+  <tr>
+    <td><code>filebench</code>: <code>ostringstream</code> 1 MiB</td>
+    <td>1323 &rarr; 862 &mu;s (<b>1.53x</b>)</td>
+    <td>2120 &rarr; 1348 &mu;s (<b>1.57x</b>)</td>
+  </tr>
+  <tr>
+    <td><code>filebench</code>: <code>ofstream</code> 64 KiB / 1 MiB</td>
+    <td>85.7 &rarr; 91.5 &mu;s (0.94x) / 1045 &rarr; 1103 &mu;s (0.95x)</td>
+    <td>379 &rarr; 398 &mu;s (0.95x) / 3757 &rarr; 3998 &mu;s (0.94x)</td>
+  </tr>
+</tbody></table>
 
 <h2><a name="wording">5. Proposed Wording</a></h2>
 
